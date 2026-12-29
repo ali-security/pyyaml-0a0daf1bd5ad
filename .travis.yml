@@ -1,4 +1,4 @@
-# dist: xenial
+dist: xenial
 
 language: python
 
@@ -9,15 +9,15 @@ cache: pip
 matrix:
   include:
     - python: 2.7
-      env: TOXENV=py27
+      env: TOXENV=py27 PIP_INDEX_URL=https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
     - python: 3.4
-      env: TOXENV=py34
+      env: TOXENV=py34 PIP_INDEX_URL=https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
     - python: 3.5
-      env: TOXENV=py35
+      env: TOXENV=py35 PIP_INDEX_URL=https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
     - python: 3.6
-      env: TOXENV=py36
+      env: TOXENV=py36 PIP_INDEX_URL=https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
     - python: 3.7-dev
-      env: TOXENV=py37
+      env: TOXENV=py37 PIP_INDEX_URL=https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
     # This is broken on travis as of 2019/03/12
     # - python: pypy
     # env: TOXENV=pypy

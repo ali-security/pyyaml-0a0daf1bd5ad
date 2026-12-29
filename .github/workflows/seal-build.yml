@@ -1,0 +1,192 @@
+# Build-and-pack workflow for the ali-security fork (the test suite runs on
+# Travis via .travis.yml). Ports the release build of packaging/build/appveyor.ps1
+# (Windows wheels, cp27/cp34-cp37 x win32/win_amd64, each built with the MSVC
+# version that built its CPython) plus the sdist (`make dist`).
+name: seal-build
+
+on:
+  workflow_dispatch: {}
+
+env:
+  PIP_INDEX_URL: https://:2019-03-13T16:35:30.601054Z@time-machines-pypi.sealsecurity.io/
+
+jobs:
+  sdist:
+    runs-on: ubuntu-24.04
+    container: python:3.7-bookworm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build requirements (release-era pins)
+        run: python -m pip install Cython==0.29.5 setuptools==40.8.0 wheel==0.33.1
+      - name: Build sdist (Makefile `dist` target)
+        run: python setup.py --with-libyaml sdist --formats=gztar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows-wheels:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['2.7', '3.4', '3.5', '3.6', '3.7']
+        arch: [x86, x64]
+    steps:
+      - name: Keep LF line endings (public wheels ship LF sources)
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      # ---- Python interpreter -------------------------------------------------
+      - name: Install python.org ${{ matrix.python }} (${{ matrix.arch }}) MSI
+        if: matrix.python == '2.7' || matrix.python == '3.4'
+        shell: pwsh
+        run: |
+          $ver = @{ '2.7' = '2.7.16'; '3.4' = '3.4.4' }['${{ matrix.python }}']
+          $suffix = if ('${{ matrix.arch }}' -eq 'x64') { '.amd64' } else { '' }
+          $msi = "python-$ver$suffix.msi"
+          Invoke-WebRequest "https://www.python.org/ftp/python/$ver/$msi" -OutFile "$env:RUNNER_TEMP\$msi"
+          $dir = "C:\Py${{ matrix.python }}-${{ matrix.arch }}"
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:RUNNER_TEMP\$msi`" /qn ALLUSERS=1 TARGETDIR=$dir"
+          if ($p.ExitCode -ne 0) { throw "msiexec exit $($p.ExitCode)" }
+          $gp = "$env:RUNNER_TEMP\get-pip.py"
+          Invoke-WebRequest "https://bootstrap.pypa.io/pip/${{ matrix.python }}/get-pip.py" -OutFile $gp
+          # retry: the index fetch has failed transiently without an error message
+          foreach ($try in 1..3) {
+            & "$dir\python.exe" $gp
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($try -eq 3) { throw "get-pip failed" }
+            Start-Sleep -Seconds 15
+          }
+          "PYTHON_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Set up Python ${{ matrix.python }} (${{ matrix.arch }})
+        if: matrix.python != '2.7' && matrix.python != '3.4'
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          architecture: ${{ matrix.arch }}
+
+      - name: Record setup-python location
+        if: matrix.python != '2.7' && matrix.python != '3.4'
+        shell: pwsh
+        run: |
+          $dir = Split-Path -Parent '${{ steps.setup-python.outputs.python-path }}'
+          "PYTHON_DIR=$dir" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # ---- Compiler matching the CPython build -------------------------------
+      - name: Install VC++ 9.0 (Visual C++ Compiler for Python 2.7)
+        if: matrix.python == '2.7'
+        shell: pwsh
+        run: |
+          $msi = "$env:RUNNER_TEMP\VCForPython27.msi"
+          Invoke-WebRequest "https://web.archive.org/web/20210106040224id_/https://download.microsoft.com/download/7/9/6/796EF2E4-801B-4FC4-AB28-B59FBF6D907B/VCForPython27.msi" -OutFile $msi
+          if ((Get-Item $msi).Length -ne 87891968) { throw "VCForPython27.msi has unexpected size $((Get-Item $msi).Length)" }
+          $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn ALLUSERS=1"
+          if ($p.ExitCode -ne 0) { throw "msiexec exit $($p.ExitCode)" }
+          $vcvars = "${env:ProgramFiles(x86)}\Common Files\Microsoft\Visual C++ for Python\9.0\vcvarsall.bat"
+          if (-not (Test-Path $vcvars)) { throw "missing $vcvars" }
+          # setup.py imports distutils before setuptools, so setuptools' VCForPython27 registry
+          # lookup is never patched in; hand distutils the vcvarsall environment instead.
+          "VCVARS_CMD=call `"$vcvars`" $(if ('${{ matrix.arch }}' -eq 'x64') { 'amd64' } else { 'x86' }) && set DISTUTILS_USE_SDK=1 && set MSSdk=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Install VC++ 10.0 (Windows SDK 7.1 compilers, headers and libs)
+        if: matrix.python == '3.4'
+        shell: pwsh
+        run: |
+          $iso = "$env:RUNNER_TEMP\GRMSDKX_EN_DVD.iso"
+          Invoke-WebRequest "https://download.microsoft.com/download/F/1/0/F10113F5-B750-4969-A255-274341AC6BCE/GRMSDKX_EN_DVD.iso" -OutFile $iso
+          $drive = (Mount-DiskImage -ImagePath $iso -PassThru | Get-Volume).DriveLetter
+          $root = "C:\vc10"
+          foreach ($m in @('vc_stdx86\vc_stdx86.msi', 'vc_stdamd64\vc_stdamd64.msi', 'WinSDKBuild_amd64\WinSDKBuild_amd64.msi')) {
+            $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/a `"${drive}:\Setup\$m`" /qn TARGETDIR=$root"
+            if ($p.ExitCode -ne 0) { throw "msiexec /a $m exit $($p.ExitCode)" }
+          }
+          Get-ChildItem $root -Recurse -Include cl.exe, link.exe, mspdb100.dll, msvcr100.dll, windows.h, kernel32.lib, msvcrt.lib, stdio.h | ForEach-Object { $_.FullName }
+          $x64 = '${{ matrix.arch }}' -eq 'x64'
+          $cls = Get-ChildItem $root -Recurse -Filter cl.exe | Where-Object { $_.FullName -match '\\VC\\bin\\' }
+          $cl = if ($x64) { $cls | Where-Object { $_.DirectoryName -match '\\bin\\amd64$' } | Select-Object -First 1 }
+                else { $cls | Where-Object { $_.DirectoryName -match '\\VC\\bin$' } | Select-Object -First 1 }
+          if (-not $cl) { throw "no VC10 cl.exe for ${{ matrix.arch }}" }
+          $vc = Split-Path -Parent $cl.DirectoryName
+          if ($x64) { $vc = Split-Path -Parent $vc }
+          $winh = Get-ChildItem $root -Recurse -Filter windows.h | Select-Object -First 1
+          $sdk = Split-Path -Parent $winh.DirectoryName
+          $paths = @($cl.DirectoryName)
+          $paths += Get-ChildItem $root -Recurse -Filter mspdb100.dll | ForEach-Object { $_.DirectoryName } | Sort-Object -Unique
+          $paths += "$vc\bin"
+          $kit = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.0.17763.0\$(if ($x64) { 'x64' } else { 'x86' })"
+          $paths += $kit
+          # vc_stdamd64 lays the x64 compiler down under "Program Files(64)"; the CRT headers
+          # and the remaining libs come from the x86 package's VC tree.
+          $vcx86 = Split-Path -Parent (Split-Path -Parent (Get-ChildItem $root -Recurse -Filter stdio.h | Where-Object { $_.DirectoryName -match '\\VC\\include$' } | Select-Object -First 1).DirectoryName)
+          $vcx86 = Join-Path $vcx86 'VC'
+          $lib = if ($x64) { "$vc\lib\amd64;$vcx86\lib\amd64;$sdk\Lib\x64" } else { "$vcx86\lib;$sdk\Lib" }
+          # distutils (msvc9compiler, VS 10.0 for CPython 3.4) takes cl/link from PATH when
+          # DISTUTILS_USE_SDK and MSSdk are set, so no vcvarsall is needed.
+          $paths | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+          "INCLUDE=$vcx86\include;$sdk\Include" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "LIB=$lib" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "DISTUTILS_USE_SDK=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "MSSdk=1" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          "VCVARS_CMD=ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          Write-Output "cl=$($cl.FullName) vc=$vc sdk=$sdk"
+
+      - name: Install VC++ 14.0 (v140 toolset)
+        if: matrix.python != '2.7' && matrix.python != '3.4'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -property installationPath
+          $p = Start-Process -Wait -PassThru "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe" -ArgumentList "modify --installPath `"$vs`" --add Microsoft.VisualStudio.Component.VC.140 --quiet --norestart --nocache"
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "VS installer exit $($p.ExitCode)" }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio 14.0\VC\bin\cl.exe")) { throw "v140 cl.exe missing" }
+          $vcarch = if ('${{ matrix.arch }}' -eq 'x64') { 'x64' } else { 'x86' }
+          $sys = if ('${{ matrix.arch }}' -eq 'x64') { "$env:SystemRoot\System32" } else { "$env:SystemRoot\SysWOW64" }
+          # distutils links the vcruntime dynamically (/MD, VCRUNTIME140.dll import like the
+          # public wheels) only when py_vcruntime_redist names an existing vcruntime140.dll;
+          # DISTUTILS_USE_SDK hands it os.environ verbatim, so set it explicitly.
+          "VCVARS_CMD=call `"$vs\VC\Auxiliary\Build\vcvarsall.bat`" $vcarch 10.0.17763.0 -vcvars_ver=14.0 && set DISTUTILS_USE_SDK=1 && set MSSdk=1 && set `"py_vcruntime_redist=$sys\vcruntime140.dll`"" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Locate Ninja (bundled with Visual Studio)
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          "NINJA_DIR=$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # ---- Build (packaging/build/appveyor.ps1 Build-Wheel) -------------------
+      - name: Build libyaml + wheel, run the test suite
+        shell: cmd
+        run: |
+          %VCVARS_CMD%
+          if errorlevel 1 exit /b 1
+          set "PATH=%PYTHON_DIR%;%PYTHON_DIR%\Scripts;%PATH%;%NINJA_DIR%"
+          where cl
+          python -c "import sys, struct; print(sys.version, struct.calcsize('P') * 8)"
+          python -W "ignore:DEPRECATION" -m pip install --upgrade pip
+          if errorlevel 1 exit /b 1
+          python -W "ignore:DEPRECATION" -m pip install --upgrade cython wheel==0.33.1 setuptools==40.8.0 --no-warn-script-location
+          if errorlevel 1 exit /b 1
+          git clone -b 0.2.2 https://github.com/yaml/libyaml.git libyaml
+          if errorlevel 1 exit /b 1
+          mkdir libyaml\build
+          pushd libyaml\build
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DYAML_STATIC_LIB_NAME=yaml ..
+          if errorlevel 1 exit /b 1
+          cmake --build .
+          if errorlevel 1 exit /b 1
+          popd
+          python setup.py --with-libyaml build_ext -I libyaml\include -L libyaml\build -D YAML_DECLARE_STATIC build test bdist_wheel
+          if errorlevel 1 exit /b 1
+          dir dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-cp${{ matrix.python }}-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
